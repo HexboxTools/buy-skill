@@ -22,11 +22,13 @@ Follow these steps; only the purchase costs money:
 1. `GET https://usebuy.ai/google/catalog`, free. One response lists every machine type
    with its price, RAM, guaranteed vCPU share and whether Self attestation is required,
    plus the accepted tokens. Choose the type from this; do not probe each type with a POST.
-2. Quote the exact body once (`buy_pay_quote`, or an unpaid `curl` POST), free. This
-   confirms the price for that body: read `price.atomic` from the MCP quote, or
+2. Quote the exact body once (`buy_pay_quote`, or an unpaid `curl` POST), free, with
+   `Prefer: respond-async`. This confirms the price: read `price.atomic` from the MCP quote, or
    `maxAmountRequired` from the selected requirement in the raw 402 response.
-3. Pay once with the same URL, method, headers, and body (`buy_curl`, or `buy curl`).
-4. For scripts, poll the returned URL with a free GET until `scriptStatus` is `done`
+3. Pay once, retaining `Prefer: respond-async` and the same URL, method, headers,
+   and body (`buy_curl`, or `buy curl`).
+4. On HTTP 202, save `Location` (or JSON `poll`) and wait for `status: ready` and
+   `vmStatus: RUNNING` through free GETs. For scripts, keep polling until `scriptStatus` is `done`
    or `failed:<code>`, then report the result. For SSH, `scriptStatus: "not_requested"`
    is expected: use the returned IP and `ssh` command once `vmStatus` is `RUNNING`,
    allowing roughly 20 more seconds for sshd. Stop if the lease expires, the VM is
@@ -257,7 +259,7 @@ used for the purchase:
 buy_pay_quote
   url:     https://usebuy.ai/google/vm
   method:  POST
-  headers: {"content-type":"application/json"}
+  headers: {"content-type":"application/json", "Prefer":"respond-async"}
   body:    "{\"script\":\"uname -a; nproc\",\"machineType\":\"e2-micro\"}"
 ```
 
@@ -272,7 +274,7 @@ Then reuse the same URL, method, headers, and body:
 buy_curl
   url:       https://usebuy.ai/google/vm
   method:    POST
-  headers:   {"content-type":"application/json"}
+  headers:   {"content-type":"application/json", "Prefer":"respond-async"}
   body:      "{\"script\":\"uname -a; nproc\",\"machineType\":\"e2-micro\"}"
   maxAmount: "<price.atomic from the MCP quote>"
 ```
@@ -291,12 +293,13 @@ An unpaid ordinary `curl` POST returns the 402 quote. The buy CLI performs the p
   umask 077
   set -o pipefail
   response_file=$(mktemp ./buy-vm.XXXXXX) || exit
-  npx --yes @celo/buy@0.8.8 --verbose curl --max-amount 0.02 \
-    -X POST -H 'content-type: application/json' \
+  headers_file=$(mktemp ./buy-vm-headers.XXXXXX) || exit
+  npx --yes @celo/buy@0.8.8 --verbose curl --max-amount 0.02 -D "$headers_file" \
+    -X POST -H 'content-type: application/json' -H 'Prefer: respond-async' \
     --data '{"script":"uname -a; nproc","machineType":"e2-micro"}' \
     https://usebuy.ai/google/vm | tee "$response_file"
   response_status=$?
-  printf 'Private response saved to %s\n' "$response_file" >&2
+  printf 'Private body: %s; headers: %s\n' "$response_file" "$headers_file" >&2
   exit "$response_status"
 )
 ```
@@ -372,7 +375,7 @@ pinned buy CLI or MCP server above, which already handles this gateway's version
 units, with the token, network, `payTo` and description. It needs no wallet and never signs:
 
 ```sh
-npx --yes @celo/buy@0.8.8 quote -X POST -H 'content-type: application/json' \
+npx --yes @celo/buy@0.8.8 quote -X POST -H 'content-type: application/json' -H 'Prefer: respond-async' \
   --data '{"script":"uname -a; nproc","machineType":"e2-micro"}' \
   https://usebuy.ai/google/vm
 ```
@@ -381,7 +384,7 @@ Add `--json` to get the raw 402 envelope instead of the table. Without the CLI, 
 preview is the 402 itself, which any unpaid request receives:
 
 ```sh
-curl -s -X POST -H 'content-type: application/json' \
+curl -s -X POST -H 'content-type: application/json' -H 'Prefer: respond-async' \
   --data '{"script":"uname -a; nproc","machineType":"e2-micro"}' \
   https://usebuy.ai/google/vm | jq '.accepts[] | {asset, maxAmountRequired, description}'
 ```
@@ -439,15 +442,71 @@ file first, then `buy receipts`.
 
 ## Collect the result
 
-**Expect the paid request to block for about a minute.** The payment is signed and settled
-at the start of that window, and the gateway returns nothing until the VM is provisioned;
-observed waits run 45 to 75 seconds with no output on either stream. Do not interrupt it:
-a Ctrl-C after signing leaves a charged VM whose poll URL was never received. Run the paid
-`curl` only with stdout redirected, as in the `tee` pattern above; with `--verbose` on a
-terminal the streamed body has been observed cut off inside the `poll` field.
+### Early acknowledgement and free polling
 
-A successful purchase returns a transaction hash, instance name, expiry, and a signed
-`poll` URL. Poll that exact URL with an ordinary free GET.
+Send `Prefer: respond-async` on both the unpaid quote and the paid retry for
+`/google/vm` and `/google/ssh`. A supporting server returns HTTP **202** after
+settlement, before provisioning completes. This is a paid purchase, not a refusal:
+
+```json
+{"jobId":"<purchase request id>","status":"pending","vmStatus":"PROVISIONING",
+ "transaction":"0x…","paymentSettled":true,
+ "poll":"https://usebuy.ai/google/vm/<signed-token>","retryAfter":15}
+```
+
+Save the `Location` response header, falling back to JSON `poll` when absent.
+Resolve a relative URL against the purchase request URL. The 202 also carries
+`Preference-Applied: respond-async`, `Retry-After: 15` and the settlement receipt.
+Keep the original body and headers private before polling.
+
+Use an ordinary **GET with no payment header**, never `buy_curl`, a payment-aware
+fetch wrapper, or a repeated POST. Poll responses are HTTP 200 with:
+
+- `status: pending` or `provisioning`, with `vmStatus: PROVISIONING`: keep waiting.
+- `status: ready` **and** `vmStatus: RUNNING`: the VM is ready. Script execution
+  is separate; keep polling for missing/null, `pending` or `running` `scriptStatus`.
+  Handle `done`, `failed:<code>` and SSH's `not_requested` as below.
+- `status: failed`, `vmStatus: FAILED`, `error: provision_failed`: stop. Preserve
+  `jobId`, `transaction`, `recoveryId`, `correlationId`, `failureClass`, `refundStatus`,
+  `paymentSettled`, `note` and any other recovery fields returned. Some fields are
+  optional. `reconciliation_required` does not promise a refund or prove no VM exists.
+  Report the evidence to the user and never re-buy automatically.
+
+Honor each response's `Retry-After`, in seconds or HTTP-date. If missing or invalid,
+wait 5 seconds; cap each wait at 30 seconds. Use an overall deadline (10 minutes by
+default), including stalled GETs. On timeout, poll errors or an unknown status, stop
+and preserve the purchase evidence. The same signed URL can be used to resume free
+polling; losing the connection is never permission to pay again.
+
+The bundled [poll helper](scripts/poll-vm.mjs) implements these rules with Node 24+,
+without a wallet or a payment client. After the CLI example above, run it on the
+saved body and `-D` headers (substitute the actual private paths printed there):
+
+```sh
+(
+  umask 077
+  node /path/to/installed/order-compute/scripts/poll-vm.mjs \
+    ./buy-vm.ABCDEF ./buy-vm-headers.ABCDEF \
+    https://usebuy.ai/google/vm > ./vm-result.json
+)
+```
+
+Use the SSH request URL for an SSH purchase. The helper writes progress to stderr
+and the final body to private stdout, including recovery details on failure (exit 1).
+Retain these files for recovery and do not publish signed poll URLs. See
+[custom fetch integration](references/async-vm.md) for the Response-based API.
+
+### Synchronous fallback
+
+Older servers may ignore `Prefer` and return their existing HTTP **200** with
+transaction, instance, expiry and signed `poll`. Keep collecting the result through
+that free poll as before; it has no top-level job `status`. The helper supports both
+shapes. Renewals remain synchronous and do not opt into this preference.
+
+On those servers, **expect the paid request to block for about a minute** with no
+output while the VM is provisioned. Do not interrupt after signing. Preserve stdout
+and headers with the private file pattern above; a lost response can leave a paid VM
+whose signed poll URL was never received.
 
 **The poll URL cannot be rebuilt.** It is not derived from the transaction hash or the
 instance name: `https://usebuy.ai/google/vm/<instance>` answers `{"error":"not_found"}`.
@@ -455,8 +514,8 @@ If the response was lost, run `buy receipts`: the purchase row carries a `poll` 
 from the paid response's `Content-Location` header. With neither the response nor that
 line, the lease is paid for and unreachable, and buying again is a second purchase.
 
-Wait about 15 seconds between polls. A poll response looks like this; there is no
-top-level `status` field:
+Follow `Retry-After` as above. A synchronous lease poll looks like this; async
+jobs additionally include the top-level `status` described above:
 
 ```json
 {"instance":"cpay-5d9837674811","vmStatus":"RUNNING","scriptStatus":"done",
@@ -501,7 +560,7 @@ each cost a first-time user an hour:
   $body = '{"script":"uname -a; nproc","machineType":"e2-micro"}'
   [IO.File]::WriteAllText("$PWD\body.json", $body, (New-Object Text.UTF8Encoding $false))
   npx --yes @celo/buy@0.8.8 curl --max-amount 0.02 -X POST `
-    -H "content-type: application/json" -d "@body.json" `
+    -H "content-type: application/json" -H "Prefer: respond-async" -d "@body.json" `
     https://usebuy.ai/google/vm | Tee-Object -Variable response
   [IO.File]::WriteAllLines("$PWD\response.json", $response, (New-Object Text.UTF8Encoding $false))
   ```
@@ -524,7 +583,7 @@ injected, instead of running a script. Quote it exactly like the script route. W
 
 ```sh
 npx --yes @celo/buy@0.8.8 --verbose curl --max-amount 0.07 \
-  -X POST -H 'content-type: application/json' \
+  -X POST -H 'content-type: application/json' -H 'Prefer: respond-async' \
   --data '{"sshKey":"ssh-ed25519 AAAA… user@host","machineType":"e2-micro"}' \
   https://usebuy.ai/google/ssh
 ```
@@ -535,7 +594,7 @@ With MCP, use:
 buy_pay_quote
   url:     https://usebuy.ai/google/ssh
   method:  POST
-  headers: {"content-type":"application/json"}
+  headers: {"content-type":"application/json", "Prefer":"respond-async"}
   body:    "{\"sshKey\":\"ssh-ed25519 AAAA… user@host\",\"machineType\":\"e2-micro\"}"
 ```
 
@@ -543,8 +602,8 @@ Send the *public* key — the contents of `~/.ssh/<name>.pub`. Never send a priv
 a key the user already has rather than generating one, and if you do generate one, say where
 it was written.
 
-A successful purchase returns the usual `transaction`, `instance`, `expiresAt`, and `poll`
-fields, plus `ip`, `user`, and a ready-made `ssh` command:
+A synchronous purchase or a completed async poll returns `transaction`, `instance`,
+`expiresAt`, and `poll`, plus `ip`, `user`, and a ready-made `ssh` command:
 
 ```json
 {"instance":"<instance>","ip":"35.212.153.43","user":"buy","ssh":"ssh buy@35.212.153.43",
@@ -614,6 +673,7 @@ failed renewal.
 | `503 at_capacity` | No | Retry later only if the user still wants the purchase. |
 | `503 at_spend_capacity` | No | Try a smaller VM or retry later with user approval. |
 | `503 coordination_unavailable` | No | Stop; the service cannot safely admit a payment. |
+| HTTP `200` poll with `status: failed` | Yes | Never re-buy. Preserve all failure/refund/recovery fields from the poll. |
 | `500 provision_failed` | Yes | Never retry. Report the transaction and correlation ID. |
 | `500 settle_uncertain` | Maybe | Never retry. Preserve the transaction, poll URL, and correlation ID. |
 | `500 renew_failed` | Yes | Never retry. Report the outcome, VM status, and transaction. |

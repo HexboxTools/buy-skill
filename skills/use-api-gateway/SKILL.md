@@ -92,6 +92,17 @@ not an estimate: the payment is not prorated if fewer results are returned. Neve
 modify provider limit fields that are absent from the public `inputSchema`; the gateway
 sets them from `maxResults`.
 
+## CPU VMs and SSH
+
+For `/google/vm` or `/google/ssh` purchases on `usebuy.ai`, follow the
+[compute procedure](https://github.com/celo-org/buy-skill/blob/main/skills/order-compute/SKILL.md).
+Send `Prefer: respond-async` on the quote and paid retry. HTTP 202 means payment
+settled: save `Location` or JSON `poll`, then use free GETs without payment headers,
+respecting `Retry-After`. Wait for `status: ready` and `vmStatus: RUNNING`, then check
+`scriptStatus` separately. On `failed`, keep the recovery evidence and never re-buy.
+Older servers can still return synchronous 200. This preference is for CPU purchases,
+not GPU leases or renewals.
+
 ## GPU leases
 
 GPU discovery is the top-level `gpuLeases` object in `/v1/catalog`, separate from
