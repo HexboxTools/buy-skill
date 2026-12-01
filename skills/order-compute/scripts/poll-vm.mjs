@@ -1,5 +1,5 @@
 /** Free VM/SSH result collection. This module never signs or retries a purchase. */
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -15,9 +15,9 @@ export function vmPurchaseRequest(body) {
 export function retryAfterMs(value, now = Date.now()) {
   const text = String(value ?? '').trim();
   if (!text) return 5_000;
-  if (/^\d+$/.test(text)) return Math.min(30_000, Number(text) * 1_000);
+  if (/^\d+$/.test(text)) return Math.max(1_000, Math.min(30_000, Number(text) * 1_000));
   const ms = /^[A-Za-z]{3},/.test(text) ? Date.parse(text) - now : NaN;
-  return Number.isFinite(ms) ? Math.min(30_000, Math.max(0, ms)) : 5_000;
+  return Number.isFinite(ms) ? Math.max(1_000, Math.min(30_000, ms)) : 5_000;
 }
 
 export class VmPollError extends Error {
@@ -57,6 +57,7 @@ export async function collectVmPurchase(response, requestUrl, {
   try {
     const url = new URL(location, requestUrl);
     if (!location || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error();
+    if (url.origin !== new URL(requestUrl).origin) throw new Error();
     pollUrl = url.href;
   } catch { throw fail('Purchase response has no usable poll URL'); }
 
@@ -95,8 +96,8 @@ export async function collectVmPurchase(response, requestUrl, {
       const next = await response.json();
       if (!next || typeof next !== 'object' || Array.isArray(next)) throw new Error();
       body = next;
-    } catch { throw fail('Free poll failed or timed out'); }
-    if (response.status !== 200) throw fail(`Free poll returned HTTP ${response.status}`);
+    } catch { throw fail('Free poll failed or timed out; run the same command again to resume free polling'); }
+    if (response.status !== 200) throw fail(`Free poll returned HTTP ${response.status}; run the same command again to resume free polling`);
     retryAfter = response.headers.get('retry-after');
     polled = true;
   }
@@ -116,10 +117,10 @@ export function responseFromCurl(body, dump) {
   return new Response(body, { status, headers });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     const [bodyFile, headersFile, requestUrl] = process.argv.slice(2);
-    if (!bodyFile || !headersFile || !requestUrl) throw new Error();
+    if (!bodyFile || !headersFile || !requestUrl) throw new Error('Usage: node poll-vm.mjs <saved-body> <saved-headers> <request-url>');
     const result = await collectVmPurchase(
       responseFromCurl(readFileSync(bodyFile, 'utf8'), readFileSync(headersFile, 'utf8')), requestUrl,
       { onProgress: ({ status, vmStatus, scriptStatus }) => {
@@ -134,7 +135,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       // Like successful results, full recovery details go to private redirected stdout.
       process.stdout.write(`${JSON.stringify(error.details)}\n`);
       console.error(error.message);
-    } else console.error('Usage: node poll-vm.mjs <saved-body> <saved-headers> <request-url>');
+    } else console.error(error.message);
     process.exitCode = 1;
   }
 }

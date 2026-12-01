@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, mkdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { collectVmPurchase, responseFromCurl, retryAfterMs, vmPurchaseRequest, VmPollError } from '../skills/order-compute/scripts/poll-vm.mjs';
@@ -62,8 +62,11 @@ test('JSON poll fallback resolves relative to the purchase URL', async () => {
 });
 
 test('old synchronous 200 keeps script collection and needs no top-level status', async () => {
-  const body = { transaction: '0x123', instance: 'vm-1', poll: ack.poll };
-  const result = await collectVmPurchase(json(body), url, { ...clock(), fetchImpl: async () => json({ vmStatus: 'RUNNING', scriptStatus: 'done', result: 'old server' }) });
+  // Even a purchase body that looks complete must make its first free GET.
+  const body = { transaction: '0x123', instance: 'vm-1', poll: ack.poll, vmStatus: 'RUNNING', scriptStatus: 'done', result: 'purchase body' };
+  let polls = 0;
+  const result = await collectVmPurchase(json(body), url, { ...clock(), fetchImpl: async () => { polls++; return json({ vmStatus: 'RUNNING', scriptStatus: 'done', result: 'old server' }); } });
+  assert.equal(polls, 1);
   assert.equal(result.instance, 'vm-1');
   assert.equal(result.result, 'old server');
   assert.deepEqual(await collectVmPurchase(json({ unchanged: true }), url), { unchanged: true });
@@ -71,7 +74,7 @@ test('old synchronous 200 keeps script collection and needs no top-level status'
 
 test('Retry-After supports seconds, dates, defaults, past dates and caps', () => {
   const now = Date.parse('2026-11-30T12:00:00Z');
-  for (const [value, expected] of [[undefined, 5000], ['', 5000], ['invalid', 5000], ['-1', 5000], ['1.5', 5000], ['15', 15000], ['0', 0], ['300', 30000], ['9'.repeat(400), 30000], ['Mon, 30 Nov 2026 12:00:12 GMT', 12000], ['Mon, 30 Nov 2026 12:02:00 GMT', 30000], ['Mon, 30 Nov 2026 11:59:00 GMT', 0]]) {
+  for (const [value, expected] of [[undefined, 5000], ['', 5000], ['invalid', 5000], ['-1', 5000], ['1.5', 5000], ['15', 15000], ['0', 1000], ['300', 30000], ['9'.repeat(400), 30000], ['Mon, 30 Nov 2026 12:00:12 GMT', 12000], ['Mon, 30 Nov 2026 12:02:00 GMT', 30000], ['Mon, 30 Nov 2026 11:59:00 GMT', 1000]]) {
     assert.equal(retryAfterMs(value, now), expected, String(value));
   }
 });
@@ -110,6 +113,7 @@ test('failed provisioning preserves recovery fields and never repeats the paid r
   }, (error) => {
     assert.ok(error instanceof VmPollError);
     assert.match(error.message, /Do not buy again/);
+    assert.match(error.message, /^VM provisioning failed\./);
     assert.equal(error.details.transaction, ack.transaction);
     for (const [key, value] of Object.entries(failure)) assert.equal(error.details[key], value);
     return true;
@@ -131,19 +135,21 @@ test('overall timeout bounds waits and preserves purchase evidence', async () =>
 });
 
 test('a stalled local poll is aborted by the overall timeout', async () => {
-  const server = createServer((_req, _res) => {});
+  let fetched = false;
+  const server = createServer((_req, _res) => { fetched = true; });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const local = `http://127.0.0.1:${server.address().port}`;
   try {
-    await assert.rejects(collectVmPurchase(json({ ...ack, poll: `${local}/poll` }, 202, { 'Retry-After': '0' }), `${local}/google/vm`, { timeoutMs: 100 }), /timed out/);
+    await assert.rejects(collectVmPurchase(json({ ...ack, poll: `${local}/poll` }, 202, { 'Retry-After': '0' }), `${local}/google/vm`, { timeoutMs: 300, sleep: async () => {} }), /timed out/);
+    assert.equal(fetched, true);
   } finally {
     server.closeAllConnections(); await new Promise((resolve) => server.close(resolve));
   }
 });
 
-for (const status of [402, 404, 500]) test(`poll HTTP ${status} stops, never signs or retries`, async () => {
+for (const status of [402, 404, 429, 500, 503]) test(`poll HTTP ${status} stops, never signs or retries`, async () => {
   let calls = 0;
-  await assert.rejects(collectVmPurchase(json(ack, 202), url, { ...clock(), fetchImpl: async () => { calls++; return json({ error: 'test' }, status); } }), new RegExp(`HTTP ${status}`));
+  await assert.rejects(collectVmPurchase(json(ack, 202), url, { ...clock(), fetchImpl: async () => { calls++; return json({ error: 'test' }, status); } }), new RegExp(`HTTP ${status}; run the same command again to resume free polling`));
   assert.equal(calls, 1);
 });
 
@@ -156,7 +162,62 @@ test('curl dump uses final status and Location rather than the quote or CONNECT 
   assert.equal(target, 'https://compute.example/google/vm/from-header');
 });
 
-for (const failed of [false, true]) test(`saved-file CLI ${failed ? 'failure' : 'success'} preserves the full response privately`, async () => {
+for (const lease of [
+  { vmStatus: 'DELETED' }, { vmStatus: 'PREEMPTED' }, { vmStatus: 'TERMINATED' },
+  { expiresAt: '1970-01-01T00:00:00.001Z' },
+]) test(`lease end ${JSON.stringify(lease)} stops after one free poll`, async () => {
+  let polls = 0;
+  await assert.rejects(collectVmPurchase(json(ack, 202), url, {
+    ...clock(), fetchImpl: async () => { polls++; return json({ ...ready, ...lease }); },
+  }), /^VmPollError: VM lease ended;/);
+  assert.equal(polls, 1);
+});
+
+test('unknown async status is rejected even when VM and script look ready', async () => {
+  let polls = 0;
+  await assert.rejects(collectVmPurchase(json(ack, 202), url, {
+    ...clock(), fetchImpl: async () => { polls++; return json({ ...ready, status: 'unexpected' }); },
+  }), /^VmPollError: Unknown async job status\./);
+  assert.equal(polls, 1);
+});
+
+test('a paid 500 with a poll URL is reported without polling', async () => {
+  let fetched = false;
+  await assert.rejects(collectVmPurchase(json({ ...ack, error: 'provision_failed' }, 500), url, {
+    ...clock(), fetchImpl: async () => { fetched = true; return json(ready); },
+  }), /^VmPollError: Compute purchase failed\./);
+  assert.equal(fetched, false);
+});
+
+for (const location of ['https://other.example/poll', 'http://compute.example/poll']) {
+  test(`off-origin Location ${location} is rejected without fetching`, async () => {
+    let fetched = false;
+    await assert.rejects(collectVmPurchase(json(ack, 202, { Location: location }), url, {
+      ...clock(), fetchImpl: async () => { fetched = true; return json(ready); },
+    }), /no usable poll URL/);
+    assert.equal(fetched, false);
+  });
+}
+
+for (const field of ['Location', 'poll']) test(`credentials in ${field} are rejected without fetching`, async () => {
+  let fetched = false;
+  const location = 'https://user:password@compute.example/poll';
+  const response = field === 'Location' ? json(ack, 202, { Location: location }) : json({ ...ack, poll: location }, 202);
+  await assert.rejects(collectVmPurchase(response, url, {
+    ...clock(), fetchImpl: async () => { fetched = true; return json(ready); },
+  }), /no usable poll URL/);
+  assert.equal(fetched, false);
+});
+
+test('network poll errors explain how to resume without making another request', async () => {
+  let polls = 0;
+  await assert.rejects(collectVmPurchase(json(ack, 202), url, {
+    ...clock(), fetchImpl: async () => { polls++; throw new Error('network unavailable'); },
+  }), /run the same command again to resume free polling/);
+  assert.equal(polls, 1);
+});
+
+for (const linked of [false, true]) for (const failed of [false, true]) test(`saved-file CLI ${linked ? 'symlinked' : 'real-path'} ${failed ? 'failure' : 'success'} preserves the full response privately`, async () => {
   const body = failed ? { status: 'failed', error: 'provision_failed', recoveryId: 'recover-1', refundStatus: 'reconciliation_required', note: 'Contact operator' } : ready;
   const server = createServer((req, res) => {
     assert.equal(req.method, 'GET');
@@ -169,11 +230,17 @@ for (const failed of [false, true]) test(`saved-file CLI ${failed ? 'failure' : 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
     const local = `http://127.0.0.1:${server.address().port}`;
+    let script = resolve('skills/order-compute/scripts/poll-vm.mjs');
+    if (linked) {
+      await mkdir(join(dir, 'installed'));
+      await symlink(resolve('skills/order-compute'), join(dir, 'installed', 'order-compute'), 'dir');
+      script = join(dir, 'installed', 'order-compute', 'scripts', 'poll-vm.mjs');
+    }
     await writeFile(join(dir, 'body'), JSON.stringify(ack), { mode: 0o600 });
     await writeFile(join(dir, 'headers'), 'HTTP/1.1 202 Accepted\r\nRetry-After: 0\r\n\r\n', { mode: 0o600 });
     let output;
     try {
-      output = await promisify(execFile)(process.execPath, ['skills/order-compute/scripts/poll-vm.mjs', join(dir, 'body'), join(dir, 'headers'), `${local}/google/vm`], { timeout: 3000 });
+      output = await promisify(execFile)(process.execPath, [script, join(dir, 'body'), join(dir, 'headers'), `${local}/google/vm`], { timeout: 5000 });
       assert.equal(failed, false);
     } catch (error) {
       assert.equal(failed, true); assert.equal(error.code, 1); output = error;
@@ -186,4 +253,22 @@ for (const failed of [false, true]) test(`saved-file CLI ${failed ? 'failure' : 
     server.closeAllConnections(); await new Promise((resolve) => server.close(resolve));
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('CLI prints the file error when arguments are present, usage only when missing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buy-poll-cli-error-'));
+  const script = resolve('skills/order-compute/scripts/poll-vm.mjs');
+  try {
+    await assert.rejects(promisify(execFile)(process.execPath, [script, join(dir, 'missing-body'), join(dir, 'headers'), url]), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /ENOENT/);
+      assert.ok(!error.stderr.includes('Usage:'));
+      return true;
+    });
+    await assert.rejects(promisify(execFile)(process.execPath, [script]), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /Usage: node poll-vm.mjs/);
+      return true;
+    });
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

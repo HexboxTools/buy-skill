@@ -22,6 +22,12 @@ Follow these steps; only the purchase costs money:
 1. `GET https://usebuy.ai/google/catalog`, free. One response lists every machine type
    with its price, RAM, guaranteed vCPU share and whether Self attestation is required,
    plus the accepted tokens. Choose the type from this; do not probe each type with a POST.
+   When async purchases are supported, the catalog includes `asyncProvisioning`:
+   `prefer: "respond-async"`, `statusCode: 202`,
+   `statuses: ["pending", "provisioning", "ready", "failed"]`, `retryAfterSeconds: 15`,
+   and `appliesTo: ["/google/vm", "/google/ssh"]`. This is the public signal to expect
+   a 202 when sending that preference to those purchase routes. Until the object is
+   present, keep the existing synchronous 200 path.
 2. Quote the exact body once (`buy_pay_quote`, or an unpaid `curl` POST), free, with
    `Prefer: respond-async`. This confirms the price: read `price.atomic` from the MCP quote, or
    `maxAmountRequired` from the selected requirement in the raw 402 response.
@@ -455,7 +461,8 @@ settlement, before provisioning completes. This is a paid purchase, not a refusa
 ```
 
 Save the `Location` response header, falling back to JSON `poll` when absent.
-Resolve a relative URL against the purchase request URL. The 202 also carries
+Resolve a relative URL against the purchase request URL. Reject a poll URL with
+credentials or a different origin from the purchase URL. The 202 also carries
 `Preference-Applied: respond-async`, `Retry-After: 15` and the settlement receipt.
 Keep the original body and headers private before polling.
 
@@ -473,10 +480,11 @@ fetch wrapper, or a repeated POST. Poll responses are HTTP 200 with:
   Report the evidence to the user and never re-buy automatically.
 
 Honor each response's `Retry-After`, in seconds or HTTP-date. If missing or invalid,
-wait 5 seconds; cap each wait at 30 seconds. Use an overall deadline (10 minutes by
+wait 5 seconds; keep each wait between 1 and 30 seconds. Use an overall deadline (10 minutes by
 default), including stalled GETs. On timeout, poll errors or an unknown status, stop
 and preserve the purchase evidence. The same signed URL can be used to resume free
-polling; losing the connection is never permission to pay again.
+polling: run the same poll command again after a 503, 429 or network error. Losing
+the connection is never permission to pay again.
 
 The bundled [poll helper](scripts/poll-vm.mjs) implements these rules with Node 24+,
 without a wallet or a payment client. After the CLI example above, run it on the
