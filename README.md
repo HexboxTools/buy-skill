@@ -32,8 +32,9 @@ a wallet the user funded: see [Prerequisite](#prerequisite-the-buy-mcp-server) b
 
 ## What a skill can and cannot do
 
-- **It is text.** Each skill is one Markdown file (plus reference pages). Nothing in this
-  repository runs on install, and no skill ships a script or a binary.
+- **It is guidance.** Skills contain Markdown instructions and reference pages.
+  `order-compute` also bundles an optional Node helper for free VM result polling.
+  Nothing runs on install; that helper never signs or sends payment.
 - **It does not install, fund or authorize anything.** The tools it describes come from
   [`@celo/buy`](https://www.npmjs.com/package/@celo/buy) on npm, published by Celo from its
   release pipeline with npm trusted publishing. The skills pin the version they were
