@@ -134,16 +134,33 @@ test('overall timeout bounds waits and preserves purchase evidence', async () =>
   assert.deepEqual(c.waits, [5000, 1000]); assert.equal(polls, 1);
 });
 
-test('a stalled local poll is aborted by the overall timeout', async () => {
-  let fetched = false;
-  const server = createServer((_req, _res) => { fetched = true; });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const local = `http://127.0.0.1:${server.address().port}`;
+test('a stalled poll is aborted by the overall timeout', async () => {
+  let polls = 0;
+  let aborted = false;
+  let watchdog;
   try {
-    await assert.rejects(collectVmPurchase(json({ ...ack, poll: `${local}/poll` }, 202, { 'Retry-After': '0' }), `${local}/google/vm`, { timeoutMs: 300, sleep: async () => {} }), /timed out/);
-    assert.equal(fetched, true);
+    await assert.rejects(collectVmPurchase(json(ack, 202), url, {
+      // Freeze scheduling time so a busy runner cannot exhaust the deadline
+      // before fetch starts. The helper's real AbortSignal timer still runs.
+      now: () => 0, timeoutMs: 50, sleep: async () => {},
+      fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+        polls++;
+        // AbortSignal.timeout uses an unref'ed timer. Keep the event loop alive
+        // and bound a regression where the helper stops supplying that signal.
+        watchdog = setTimeout(() => reject(new Error('abort not observed')), 2000);
+        const onAbort = () => {
+          aborted = true;
+          clearTimeout(watchdog);
+          reject(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    }), /Free poll failed or timed out/);
+    assert.equal(polls, 1);
+    assert.equal(aborted, true);
   } finally {
-    server.closeAllConnections(); await new Promise((resolve) => server.close(resolve));
+    clearTimeout(watchdog);
   }
 });
 
