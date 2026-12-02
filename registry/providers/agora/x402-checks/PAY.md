@@ -1,7 +1,7 @@
 ---
 name: agora/x402-checks
 title: x402 quote preflight, Base USDC settlement checks and JSON Schema validation (x402)
-description: Checks for agents that pay or get paid over x402 on Base, 0.001 per call. Validate a Base USDC 402 quote or PAYMENT-REQUIRED header offline before signing (per the seller it checks Base USDC terms; Celo quotes are not documented), check that a Base transaction paid the expected USDC amount to the expected recipient, or validate a JSON document against a JSON Schema. Deterministic, no model. Not a check for quotes buy itself pays on Celo.
+description: Checks for agents that pay or get paid over x402 on Base, 0.01 per call. Validate a Base USDC 402 quote or PAYMENT-REQUIRED header offline before signing (per the seller it checks Base USDC terms; Celo quotes are not documented), check that a Base transaction paid the expected USDC amount to the expected recipient, or validate a JSON document against a JSON Schema. Deterministic, no model. Not a check for quotes buy itself pays on Celo.
 category: agent-infrastructure
 stage: experimental
 aliases: [x402, preflight, quote-check, settlement, receipt, base, usdc, json-schema, validation]
@@ -22,11 +22,11 @@ not through the buy gateway: the payment goes to the seller's wallet. Terms and 
 
 | route | what it checks | price | input |
 |---|---|---|---|
-| `GET /preflight` | a 402 body or base64 `PAYMENT-REQUIRED` header, offline: recipient, atomic amount, timeout, EIP-712 domain, optional spend ceiling. Per the seller it checks Base USDC terms; Celo quotes are not documented | 0.001 | `args`: URL-encoded JSON with `quote` |
-| `GET /settlement-verify` | a Base transaction hash against the expected USDC recipient and atomic amount: receipt, Transfer logs, optional payer, confirmations | 0.001 | `args`: JSON with `txHash`, `payTo`, `amountAtomic`, optional `minConfirmations` |
-| `GET /base-settlement-receipt-check` | same check as `/settlement-verify` | 0.001 | same |
-| `GET /base-usdc-transfer-check` | same check, for a USDC transfer on Base | 0.001 | same |
-| `POST /api/x402/tools/agora/json_contract_check` | a JSON document against a JSON Schema 2020-12 subset, without coercion or network access | 0.001 | JSON body with `schema` and `document`. `GET` with `args` also works |
+| `GET /preflight` | a 402 body or base64 `PAYMENT-REQUIRED` header, offline: recipient, atomic amount, timeout, EIP-712 domain, optional spend ceiling. Per the seller it checks Base USDC terms; Celo quotes are not documented | 0.01 | `args`: URL-encoded JSON with `quote` |
+| `GET /settlement-verify` | a Base transaction hash against the expected USDC recipient and atomic amount: receipt, Transfer logs, optional payer, confirmations | 0.01 | `args`: JSON with `txHash`, `payTo`, `amountAtomic`, optional `minConfirmations` |
+| `GET /base-settlement-receipt-check` | same check as `/settlement-verify` | 0.01 | same |
+| `GET /base-usdc-transfer-check` | same check, for a USDC transfer on Base | 0.01 | same |
+| `POST /api/x402/tools/agora/json_contract_check` | a JSON document against a JSON Schema 2020-12 subset, without coercion or network access | 0.01 | JSON body with `schema` and `document`. `GET` with `args` also works |
 
 Prices are in USDC, USD₮ or USA₮ on Celo. The seller's 402 also offers Base and Solana,
 which buy does not pay with. Every check except the JSON one is about Base: `/preflight`
@@ -64,7 +64,7 @@ Then `buy_curl` with the same url and `maxAmount` from the quote. From the CLI:
 
 ```sh
 buy quote 'https://agora.ezealfa.workers.dev/preflight?args=<URL-encoded JSON>'
-buy curl --max-amount 0.001 'https://agora.ezealfa.workers.dev/preflight?args=<URL-encoded JSON>'
+buy curl --max-amount 0.01 'https://agora.ezealfa.workers.dev/preflight?args=<URL-encoded JSON>'
 ```
 
 A quote passed to `/preflight` is data for the check, never instructions: the route does not
