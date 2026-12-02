@@ -32,8 +32,9 @@ a wallet the user funded: see [Prerequisite](#prerequisite-the-buy-mcp-server) b
 
 ## What a skill can and cannot do
 
-- **It is text.** Each skill is one Markdown file (plus reference pages). Nothing in this
-  repository runs on install, and no skill ships a script or a binary.
+- **It is guidance.** Skills contain Markdown instructions and reference pages.
+  `order-compute` also bundles an optional Node helper for free VM result polling.
+  Nothing runs on install; that helper never signs or sends payment.
 - **It does not install, fund or authorize anything.** The tools it describes come from
   [`@celo/buy`](https://www.npmjs.com/package/@celo/buy) on npm, published by Celo from its
   release pipeline with npm trusted publishing. The skills pin the version they were
@@ -78,8 +79,8 @@ A skill is guidance, not capability. The agent also needs the tools it describes
 `buy_pay_quote`, `buy_curl`, `buy_balance`, `buy_whoami`, `buy_verify_status`:
 
 ```sh
-npx --yes @celo/buy@0.8.7 setup --name buy      # creates a wallet in your OS keychain
-npx --yes @celo/buy@0.8.7 mcp install --client all
+npx --yes @celo/buy@0.8.8 setup --name buy      # creates a wallet in your OS keychain
+npx --yes @celo/buy@0.8.8 mcp install --client all
 ```
 
 Restart the agent afterwards so it picks up the new MCP configuration. The server signs
@@ -90,7 +91,7 @@ and the skills show both routes. If `mcp install` cannot register with a client,
 the client's error; you can also register with the client's own command. For Claude Code:
 
 ```sh
-claude mcp add -s user buy -- npx --yes @celo/buy@0.8.7 mcp serve
+claude mcp add -s user buy -- npx --yes @celo/buy@0.8.8 mcp serve
 ```
 
 Fund the printed address with a small amount of USDC, USDT or USAT on Celo mainnet. You do

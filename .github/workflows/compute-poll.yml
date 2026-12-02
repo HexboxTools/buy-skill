@@ -1,0 +1,23 @@
+name: compute poll
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - skills/order-compute/**
+      - scripts/poll-vm.test.mjs
+      - .github/workflows/compute-poll.yml
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test scripts/poll-vm.test.mjs
+      - run: node --check skills/order-compute/scripts/poll-vm.mjs
