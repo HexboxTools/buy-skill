@@ -268,6 +268,8 @@ For Monid capabilities, read `output` as the provider result. Chainstack returns
 JSON-RPC object or array directly; match batch replies by `id`. Cencori returns the
 OpenAI-compatible response directly; read `choices[0].message.content`. Report:
 
+For `x.posts.search`, read posts from `output.items` and pagination from `output.nextCursor` (string or null). Pass a non-empty `nextCursor` back as `cursor` with the same query and type for another separately quoted and paid page. `media` searches photos only; `people` and `lists` return HTTP 400 before payment. Do not parse TikHub timeline fields or `output.data`.
+
 - the capability used;
 - the selected token and paid amount;
 - the transaction hash;
