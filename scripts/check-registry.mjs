@@ -18,9 +18,13 @@
  *   <changes file>       `git diff --name-status <base>...<head> -- registry/`
  *   <base registry dir>  the base branch's `registry/`, so a changed entry is
  *                        compared with what it replaces
+ *
+ *        node scripts/check-registry.mjs <registry dir> --all [summary.md]
+ *   Quotes every entry in `<registry dir>` as it stands, for the scheduled run:
+ *   a seller's price or tokens can move after the entry merged.
  */
 
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseFrontmatter, parsePayDoc } from '@celo/buy-registry';
@@ -37,6 +41,61 @@ const MAX_ENTRIES = 10;
 export const NOTICE = '> Experimental listing:';
 /** Files a maintainer keeps next to the entries. A change to one is not an entry. */
 const DOCS = new Set(['registry/README.md', 'registry/LISTING.md']);
+
+/** A decimal amount as a whole number of 1e-18 units, so two prices compare exactly. */
+const DECIMAL = /^\d+(?:\.\d{1,18})?$/;
+const units = (decimal) => {
+  const [whole, fraction = ''] = decimal.split('.');
+  return BigInt(whole + fraction.padEnd(18, '0'));
+};
+
+/**
+ * The spending caps the entry's own examples pay `service_url` with: every
+ * `buy curl --max-amount <number>` whose URL has the entry's origin and path.
+ * An example for another route is left alone, since only `service_url` is
+ * quoted, and so is a placeholder such as `<quoted amount>`. `token` is the
+ * example's `--token`, when it names one.
+ */
+export function exampleCaps(body, serviceUrl) {
+  const caps = [];
+  const commands = String(body).replace(/\\\r?\n/g, ' ').split('\n');
+  for (const command of commands) {
+    if (!/\bbuy\s+curl\b/.test(command)) continue;
+    const cap = command.match(/--max-amount[\s=]+(\S+)/)?.[1];
+    if (!cap || !DECIMAL.test(cap)) continue;
+    const target = command.match(/https:\/\/[^\s'"`]+/)?.[0];
+    let url;
+    try {
+      url = new URL(target);
+    } catch {
+      continue;
+    }
+    if (url.origin !== serviceUrl.origin || url.pathname !== serviceUrl.pathname) continue;
+    caps.push({ cap, token: command.match(/--token[\s=]+([A-Za-z]+)/)?.[1]?.toUpperCase() });
+  }
+  return caps;
+}
+
+/**
+ * The examples that cannot work as written: the cap is below what the 402
+ * asks. An example that names a token is held to that token's price; one that
+ * does not is held to the cheapest listed token, so it fails only when no
+ * token the entry lists could pay within the cap.
+ */
+export function capProblems(caps, offers) {
+  const problems = [];
+  for (const { cap, token } of caps) {
+    const held = offers.filter((offer) => (token ? offer.symbol === token : true));
+    if (held.length === 0) continue;
+    const cheapest = held.reduce((a, b) => (units(b.price) < units(a.price) ? b : a));
+    if (units(cap) < units(cheapest.price)) {
+      problems.push(
+        `the example pays with \`--max-amount ${cap}\` and the 402 asks ${cheapest.price} ${cheapest.symbol}, so buy would refuse it at the cap`,
+      );
+    }
+  }
+  return [...new Set(problems)];
+}
 
 /**
  * The entries a diff touches. Renames and copies count as an addition at the
@@ -104,6 +163,7 @@ export function readEntry(content, fqn, { added }) {
       method: data.service_method === 'POST' ? 'POST' : 'GET',
       path: `${url.pathname}${url.search}`,
     },
+    caps: url ? exampleCaps(entry.body, url) : [],
   };
 }
 
@@ -140,9 +200,11 @@ export function compareWithBase(content, baseContent, fqn) {
 /**
  * Every check for the changed entries. `read`, `readBase` and `request` are
  * injected by tests. `readBase` reads an entry from the base branch; a changed
- * entry whose base copy cannot be read is checked as if it were new.
+ * entry whose base copy cannot be read is checked as if it were new. An entry
+ * of kind `listed` is one already merged, quoted again by the scheduled run.
+ * `limit` is how many entries one run quotes.
  */
-export async function checkRegistry(changes, { read, readBase, request = probe }) {
+export async function checkRegistry(changes, { read, readBase, request = probe, limit = MAX_ENTRIES }) {
   const results = [];
   const add = (ok, entry, detail) => results.push({ ok, entry, detail });
   let quoted = 0;
@@ -175,38 +237,57 @@ export async function checkRegistry(changes, { read, readBase, request = probe }
         baseContent = undefined;
       }
     }
-    const entry = readEntry(content, fqn, { added: kind === 'added' || baseContent === undefined });
+    const added = kind === 'added' || (kind === 'changed' && baseContent === undefined);
+    const entry = readEntry(content, fqn, { added });
     if (baseContent !== undefined) entry.problems.push(...compareWithBase(content, baseContent, fqn));
     for (const problem of entry.problems) add(false, fqn, problem);
     if (entry.problems.length > 0) continue;
-    if (++quoted > MAX_ENTRIES) {
+    if (++quoted > limit) {
       add(false, fqn, 'too many entries in one pull request to quote; split it');
       continue;
     }
     // One unpaid request per entry: every claimed token is judged from the same 402.
     const challenge = readChallenge(await request(entry.origin, entry.route));
-    const payable = new Set(challenge.offers.map((offer) => offer.symbol));
+    const offers = new Map(challenge.offers.map((offer) => [offer.symbol, offer]));
     for (const asset of entry.assets) {
-      if (payable.has(asset)) {
-        add(true, fqn, `${asset}: the 402 offers it on Celo and buy can pay it`);
+      const offer = offers.get(asset);
+      if (offer) {
+        add(true, fqn, `${asset}: the 402 asks ${offer.price} on Celo and buy can pay it`);
       } else {
         const why = challenge.problems[0] ?? 'the 402 has no payable Celo offer in this token';
         add(false, fqn, `${asset}: ${why}`);
       }
     }
+    const listed = challenge.offers.filter((offer) => entry.assets.includes(offer.symbol));
+    for (const problem of capProblems(entry.caps, listed)) add(false, fqn, problem);
   }
   return results;
 }
 
+/** Every entry under `<registry dir>/providers`, as the scheduled run checks them. */
+export function listedEntries(registryDir) {
+  const root = join(registryDir, 'providers');
+  const names = (dir) =>
+    readdirSync(dir, { withFileTypes: true })
+      .filter((item) => item.isDirectory() && SEGMENT.test(item.name))
+      .map((item) => item.name)
+      .sort();
+  return names(root).flatMap((org) =>
+    names(join(root, org))
+      .filter((name) => existsSync(join(root, org, name, 'PAY.md')))
+      .map((name) => ({ kind: 'listed', fqn: `${org}/${name}`, org })),
+  );
+}
+
 export function summary(results) {
-  if (results.length === 0) return 'No catalog entry was added or changed.\n';
+  if (results.length === 0) return 'No catalog entry to check.\n';
   const rows = results.map(
     (r) => `| ${r.ok ? 'pass' : 'fail'} | \`${r.entry}\` | ${r.detail.replace(/\|/g, '\\|')} |`,
   );
   return [
     '### Registry check',
     '',
-    'One unpaid request per entry. Nothing was signed or paid, and passing does not list the service: a maintainer reviews and merges.',
+    'One unpaid request per entry, and the price in each row is what the 402 asked. Nothing was signed or paid, and passing does not list the service: a maintainer reviews and merges.',
     '',
     '| Result | Entry | What the check found |',
     '|---|---|---|',
@@ -218,9 +299,10 @@ export function summary(results) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const [registryDir, changesFile, summaryFile, baseRegistryDir] = process.argv.slice(2);
   if (!registryDir || !changesFile) {
-    console.error('usage: node scripts/check-registry.mjs <registry dir> <changes file> [summary.md] [base registry dir]');
+    console.error('usage: node scripts/check-registry.mjs <registry dir> <changes file>|--all [summary.md] [base registry dir]');
     process.exit(2);
   }
+  const all = changesFile === '--all';
   // A symlink could point the read anywhere on the runner; a listing is a
   // plain file that resolves inside the registry directory.
   const reader = (dir) => {
@@ -234,8 +316,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     };
   };
   const read = reader(registryDir);
-  const readBase = baseRegistryDir && existsSync(baseRegistryDir) ? reader(baseRegistryDir) : undefined;
-  const results = await checkRegistry(changedEntries(readFileSync(changesFile, 'utf8')), { read, readBase });
+  const readBase = !all && baseRegistryDir && existsSync(baseRegistryDir) ? reader(baseRegistryDir) : undefined;
+  const changes = all ? listedEntries(registryDir) : changedEntries(readFileSync(changesFile, 'utf8'));
+  const results = await checkRegistry(changes, { read, readBase, limit: all ? Infinity : MAX_ENTRIES });
   const text = summary(results);
   process.stdout.write(text);
   if (summaryFile) writeFileSync(summaryFile, text);

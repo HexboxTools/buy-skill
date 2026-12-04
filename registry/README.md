@@ -41,12 +41,18 @@ it adds or changes, the job:
   fields in [LISTING.md](LISTING.md);
 - sends **one unpaid request** to `service_url`, as an agent's quote would, and reads the 402;
 - fails unless the 402 offers every token the entry claims, on Celo mainnet, in a form buy can
-  pay;
+  pay, and shows the price the 402 asked for each token;
+- fails when a `buy curl --max-amount` example for `service_url` is below that price, since
+  buy would refuse the call at the cap;
 - for a change to an existing entry, fails when `service_url` moves to another origin or the
   change drops `stage: experimental`. Both are confirmed with the seller by a maintainer.
 
 It signs nothing and pays nothing. The job summary says what it found, in the check's own
 words.
+
+The `registry recheck` job runs the same check over every listed entry once a day, because a
+price or a token can change after an entry merges. It only reports: a red run means an entry
+no longer matches its seller's 402, and a maintainer takes it up with the seller.
 
 ## What a maintainer looks at
 

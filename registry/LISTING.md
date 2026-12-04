@@ -99,6 +99,7 @@ Title: `list <org>/<name>`. In the description, answer these, since a maintainer
 - **Facilitator:** the Celo facilitator (`https://api.x402.celo.org`) or which one you use.
 - **ERC-8004 agent id on Celo**, if you have one.
 
-The `registry check` job then quotes the entry and reports in its summary. Passing it does not
-list the service: a maintainer reviews and merges, and the entry reaches agents at the
-gateway's next deploy.
+The `registry check` job then quotes the entry and reports in its summary, with the price your
+402 asked. A `buy curl --max-amount` example for `service_url` has to cover that price.
+Passing the check does not list the service: a maintainer reviews and merges, and the entry
+reaches agents at the gateway's next deploy.

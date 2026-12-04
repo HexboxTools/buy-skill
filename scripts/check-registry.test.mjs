@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { parsePayDoc } from '@celo/buy-registry';
-import { NOTICE, RESERVED, changedEntries, checkRegistry, compareWithBase, readEntry, summary } from './check-registry.mjs';
+import {
+  NOTICE,
+  RESERVED,
+  capProblems,
+  changedEntries,
+  checkRegistry,
+  compareWithBase,
+  exampleCaps,
+  listedEntries,
+  readEntry,
+  summary,
+} from './check-registry.mjs';
 
 const USDC = '0xcebA9300f2b948710d2653dD7B07f33A8B32118C';
 const USAT = '0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771';
@@ -25,7 +38,7 @@ const challenge = (...accepts) => ({
 const usdc = offer(USDC, { name: 'USDC', version: '2' });
 const usat = offer(USAT, { name: 'Tether America USD', version: '1' });
 
-const payDoc = ({ fqn = 'late/seller', extra = 'stage: experimental\n', assets = 'USDC, USAT', url = 'https://api.example.com/rates', notice = `${NOTICE} an early-stage third-party seller.` } = {}) => `---
+const payDoc = ({ fqn = 'late/seller', extra = 'stage: experimental\n', assets = 'USDC, USAT', url = 'https://api.example.com/rates', notice = `${NOTICE} an early-stage third-party seller.`, body = 'Body.' } = {}) => `---
 name: ${fqn}
 title: Late Seller
 description: Rates for agents.
@@ -41,7 +54,7 @@ payment:
 
 ${notice}
 
-Body.
+${body}
 `;
 
 describe('changedEntries', () => {
@@ -232,6 +245,140 @@ describe('checkRegistry', () => {
       },
     });
     assert.deepEqual(results.map((r) => [r.ok, r.detail]), [[false, 'the file cannot be read']]);
+  });
+});
+
+describe('the quoted price', () => {
+  const added = [{ kind: 'added', fqn: 'late/seller', org: 'late' }];
+  const pay = (cap, rest = "'https://api.example.com/rates?pair=usd-ngn'") =>
+    `\`\`\`sh\nbuy curl --max-amount ${cap} ${rest}\n\`\`\``;
+  const check = (body, ...accepts) =>
+    checkRegistry(added, { read: () => payDoc({ body }), request: async () => challenge(...accepts) });
+
+  it('shows what the 402 asks, per token, in the passing row', async () => {
+    const results = await check('Body.', usdc, { ...usat, maxAmountRequired: '25000' });
+    assert.deepEqual(results.map((r) => [r.ok, r.detail]), [
+      [true, 'USDC: the 402 asks 0.01 on Celo and buy can pay it'],
+      [true, 'USAT: the 402 asks 0.025 on Celo and buy can pay it'],
+    ]);
+    assert.match(summary(results), /the 402 asks 0\.025 on Celo/);
+  });
+
+  it('fails an example whose --max-amount is below the quote, and names both numbers', async () => {
+    const results = await check(pay('0.001'), usdc, usat);
+    assert.deepEqual(results.filter((r) => !r.ok).map((r) => r.detail), [
+      'the example pays with `--max-amount 0.001` and the 402 asks 0.01 USDC, so buy would refuse it at the cap',
+    ]);
+  });
+
+  it('passes the same example at the quoted amount, however the number is written', async () => {
+    for (const cap of ['0.01', '0.010', '0.02', '1']) {
+      const results = await check(pay(cap), usdc, usat);
+      assert.deepEqual(results.map((r) => r.ok), [true, true], cap);
+    }
+  });
+
+  it('compares exactly, with no rounding', async () => {
+    const results = await check(pay('0.009999'), usdc, usat);
+    assert.equal(results.filter((r) => !r.ok).length, 1);
+  });
+
+  it('holds an example that names a token to that token, and any other to the cheapest listed one', async () => {
+    const dearUsat = { ...usat, maxAmountRequired: '20000' };
+    const open = await check(pay('0.01'), usdc, dearUsat);
+    assert.deepEqual(open.map((r) => r.ok), [true, true]);
+    const dearFirst = await check(pay('0.01'), dearUsat, usdc);
+    assert.deepEqual(dearFirst.map((r) => r.ok), [true, true]);
+    const named = await check(pay('0.01', "--token USAT 'https://api.example.com/rates'"), usdc, dearUsat);
+    assert.deepEqual(named.filter((r) => !r.ok).map((r) => r.detail), [
+      'the example pays with `--max-amount 0.01` and the 402 asks 0.02 USAT, so buy would refuse it at the cap',
+    ]);
+  });
+
+  it('does not hold a token the entry does not list against the example', async () => {
+    const cheapUsat = { ...usat, maxAmountRequired: '1000' };
+    const results = await checkRegistry(added, {
+      read: () => payDoc({ assets: 'USDC', body: pay('0.001') }),
+      request: async () => challenge(usdc, cheapUsat),
+    });
+    assert.deepEqual(results.map((r) => r.ok), [true, false]);
+    assert.match(results[1].detail, /asks 0\.01 USDC/);
+  });
+
+  it('reports one failure for the same cap written twice', () => {
+    const offers = [{ symbol: 'USDC', price: '0.01' }];
+    assert.equal(capProblems([{ cap: '0.001' }, { cap: '0.001' }], offers).length, 1);
+    assert.deepEqual(capProblems([{ cap: '0.001', token: 'USDT' }], offers), []);
+  });
+
+  describe('exampleCaps', () => {
+    const url = new URL('https://api.example.com/rates');
+    const caps = (body) => exampleCaps(body, url);
+
+    it('reads the cap of a buy curl example for service_url, with its query', () => {
+      assert.deepEqual(caps("buy curl --max-amount 0.01 'https://api.example.com/rates?pair=usd-ngn'"), [
+        { cap: '0.01', token: undefined },
+      ]);
+      assert.deepEqual(caps('npx --yes @celo/buy curl --max-amount=0.5 https://api.example.com/rates'), [
+        { cap: '0.5', token: undefined },
+      ]);
+    });
+
+    it('reads a command that continues over several lines, and its --token', () => {
+      const body = "buy curl --token usat --max-amount 0.01 -X POST \\\n  -d '{}' \\\n  'https://api.example.com/rates'";
+      assert.deepEqual(caps(body), [{ cap: '0.01', token: 'USAT' }]);
+    });
+
+    it('leaves alone a placeholder, another route, another origin and a quote', () => {
+      assert.deepEqual(caps('buy curl --max-amount <quoted amount> https://api.example.com/rates'), []);
+      assert.deepEqual(caps('buy curl --max-amount 0.001 https://api.example.com/other'), []);
+      assert.deepEqual(caps('buy curl --max-amount 0.001 https://api.example.org/rates'), []);
+      assert.deepEqual(caps('buy quote https://api.example.com/rates\nThe cap is --max-amount 0.001.'), []);
+      assert.deepEqual(caps('buy curl --max-amount 0.001 not-a-url'), []);
+      assert.deepEqual(caps('Pass --max-amount 0.001 when you pay https://api.example.com/rates today.'), []);
+    });
+  });
+});
+
+describe('the scheduled run over every entry', () => {
+  it('lists every <org>/<name> that holds a PAY.md, in order, and nothing else', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'registry-'));
+    for (const fqn of ['zed/one', 'late/seller', 'late/another', 'empty/dir', 'Bad_Org/x']) {
+      mkdirSync(join(dir, 'providers', fqn), { recursive: true });
+      if (fqn !== 'empty/dir') writeFileSync(join(dir, 'providers', fqn, 'PAY.md'), payDoc({ fqn }));
+    }
+    writeFileSync(join(dir, 'providers', 'README.md'), 'not an entry');
+    assert.deepEqual(listedEntries(dir), [
+      { kind: 'listed', fqn: 'late/another', org: 'late' },
+      { kind: 'listed', fqn: 'late/seller', org: 'late' },
+      { kind: 'listed', fqn: 'zed/one', org: 'zed' },
+    ]);
+  });
+
+  it('checks a listed entry as it stands: no experimental stage is asked of it', async () => {
+    const results = await checkRegistry([{ kind: 'listed', fqn: 'late/seller', org: 'late' }], {
+      read: () => payDoc({ extra: '', notice: 'A reviewed listing.' }),
+      request: async () => challenge(usdc, usat),
+    });
+    assert.deepEqual(results.map((r) => r.ok), [true, true]);
+  });
+
+  it('reports a listed entry whose price moved above its example', async () => {
+    const results = await checkRegistry([{ kind: 'listed', fqn: 'late/seller', org: 'late' }], {
+      read: () => payDoc({ body: "buy curl --max-amount 0.001 'https://api.example.com/rates'" }),
+      request: async () => challenge(usdc, usat),
+    });
+    assert.equal(results.filter((r) => !r.ok).length, 1);
+  });
+
+  it('quotes at most ten entries for a pull request, and all of them when told to', async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ kind: 'listed', fqn: `late/seller-${i}`, org: 'late' }));
+    const options = { read: (fqn) => payDoc({ fqn }), request: async () => challenge(usdc, usat) };
+    const capped = await checkRegistry(many, options);
+    assert.equal(capped.filter((r) => !r.ok).length, 2);
+    const all = await checkRegistry(many, { ...options, limit: Infinity });
+    assert.equal(all.filter((r) => !r.ok).length, 0);
+    assert.equal(all.length, 24);
   });
 });
 

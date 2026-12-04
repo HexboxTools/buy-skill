@@ -1,0 +1,50 @@
+# Quotes every catalog entry again, once a day.
+#
+# The registry check runs only on a pull request that touches registry/, so
+# nothing looks at an entry after it merges. A seller can raise a price, drop
+# a token or take the service down, and the entry keeps telling agents the old
+# story. This run asks each listed URL for its 402 again, unpaid, and goes red
+# when an entry no longer matches: the URL does not answer 402, a listed token
+# is no longer offered on Celo, or the entry's own `--max-amount` example is
+# below what the 402 asks.
+#
+# It reports and nothing else. No entry is edited or removed here: a
+# maintainer reads the summary and takes it up with the seller.
+#
+# Nothing here spends anything or needs a secret.
+name: registry recheck
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: registry-recheck
+  cancel-in-progress: true
+
+jobs:
+  recheck:
+    name: quote every listed entry
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: quote every entry in registry/providers
+        run: |
+          set -euo pipefail
+          scripts/install-pinned-core.sh @celo/buy-registry
+          status=0
+          node scripts/check-registry.mjs registry --all "$RUNNER_TEMP/summary.md" || status=$?
+          if [ -f "$RUNNER_TEMP/summary.md" ]; then cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$status"
