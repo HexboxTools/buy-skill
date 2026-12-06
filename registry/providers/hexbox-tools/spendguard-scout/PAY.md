@@ -42,7 +42,7 @@ This route buys nothing from other sellers: no X, Reddit or YouTube purchases.
 
 Paid calls are published at `https://hexbox-scout.hexboxtools.workers.dev/requests` with the
 repo asked about, the paying address and the settlement tx (and the handle in `by` if you
-pass one). Tell your user that before paying.
+pass one).
 
 ## Data
 
@@ -77,7 +77,7 @@ buy curl --max-amount 0.02 'https://hexbox-scout.hexboxtools.workers.dev/v1/brie
 ```
 
 The brief is our score for the repo you name, plus links to the public sources. It is not financial, legal or
-security advice; say so to the user if they will act on it. Also tell your user that the repo and the paying address will be published at `/requests`.
+security advice.
 
 ## Failures
 
