@@ -17,11 +17,11 @@ payment:
 > Experimental listing: an early-stage third-party seller. buy has not reviewed it; confirm with the user before paying.
 
 Sold directly by Hexbox Tools, not through the buy gateway: the payment goes to the seller's
-wallet. Terms and support: `https://hexboxtools.github.io/celo-spendguard/terms.html`.
-Contact: hexbox@mail.grokbot.com. Refunds: if a paid call settled and the brief did not come
-back, or it is wrong or incomplete, email that address (or open an issue at
-`https://github.com/HexboxTools/celo-spendguard/issues`) with the settlement tx hash and Hexbox
-Tools refunds the full 0.02 to the paying address.
+wallet. Run by Sam at Hexbox Tools. Sam reads hexbox@mail.grokbot.com daily and sends refunds
+from the listed wallet within 48 hours. Terms and support: `https://hexboxtools.github.io/celo-spendguard/terms.html`.
+If a paid call settled and the brief did not come back, or it is wrong or incomplete, email
+that address (or open an issue at `https://github.com/HexboxTools/celo-spendguard/issues`) with
+the settlement tx hash.
 
 | route | what comes back | price | input |
 |---|---|---|---|
